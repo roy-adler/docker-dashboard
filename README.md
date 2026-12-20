@@ -21,6 +21,7 @@ AUTH_MODE=authelia docker compose up --build
 Optional:
 
 - `REMOTE_USER_HEADER` — header to read (default: `Remote-User`, matching Authelia)
+- `TRUSTED_PROXIES` — comma-separated IPs or hostnames of the reverse proxy (default: `traefik`). `Remote-User` is only accepted from these peers; hostnames are re-resolved every 30 seconds.
 - `AUTHELIA_LOGOUT_URL` — URL for the dashboard **Logout** button (your Authelia portal sign-out URL)
 
 **Standalone password auth (legacy):**
