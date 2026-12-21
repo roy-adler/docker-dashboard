@@ -5,6 +5,8 @@ import { URL, fileURLToPath } from "node:url";
 import path from "node:path";
 import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import { execFile } from "node:child_process";
+import dns from "node:dns/promises";
+import net from "node:net";
 import express from "express";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
@@ -42,6 +44,51 @@ const isAutheliaMode = authMode === "authelia";
 const remoteUserHeaderName = String(
   process.env.REMOTE_USER_HEADER || "Remote-User"
 ).toLowerCase();
+
+// In Authelia mode the Remote-User header is only believed when the TCP peer is the reverse proxy.
+// Any other container on the same Docker network could otherwise send the header itself.
+// TRUSTED_PROXIES: comma-separated IPs or hostnames (resolved via DNS, e.g. the Traefik container name).
+const trustedProxyEntries = String(process.env.TRUSTED_PROXIES || "traefik")
+  .split(",")
+  .map((entry) => entry.trim())
+  .filter(Boolean);
+let trustedProxyIps = new Set(trustedProxyEntries.filter((entry) => net.isIP(entry)));
+
+function normalizeIp(address) {
+  const value = String(address || "");
+  return value.startsWith("::ffff:") ? value.slice(7) : value;
+}
+
+async function refreshTrustedProxyIps() {
+  const resolved = new Set();
+  for (const entry of trustedProxyEntries) {
+    if (net.isIP(entry)) {
+      resolved.add(normalizeIp(entry));
+      continue;
+    }
+    try {
+      const addresses = await dns.lookup(entry, { all: true });
+      for (const { address } of addresses) {
+        resolved.add(normalizeIp(address));
+      }
+    } catch (error) {
+      console.warn(`Could not resolve trusted proxy "${entry}": ${error.code || error.message}`);
+    }
+  }
+  trustedProxyIps = resolved;
+}
+
+function isFromTrustedProxy(req) {
+  return trustedProxyIps.has(normalizeIp(req.socket?.remoteAddress));
+}
+
+if (isAutheliaMode) {
+  await refreshTrustedProxyIps();
+  setInterval(refreshTrustedProxyIps, 30 * 1000).unref();
+  if (trustedProxyIps.size === 0) {
+    console.warn("No trusted proxy could be resolved: every request will be treated as unauthenticated.");
+  }
+}
 
 const dashboardPassword = process.env.DASHBOARD_PASSWORD;
 if (!isAutheliaMode && !dashboardPassword) {
@@ -226,7 +273,10 @@ function isAuthenticatedFromCookieHeader(cookieHeader) {
 
 function isAuthenticated(req) {
   if (isAutheliaMode) {
-    return String(req.headers[remoteUserHeaderName] || "").trim() !== "";
+    return (
+      isFromTrustedProxy(req) &&
+      String(req.headers[remoteUserHeaderName] || "").trim() !== ""
+    );
   }
   if (isAuthenticatedFromCookieHeader(req.headers.cookie)) {
     return true;
